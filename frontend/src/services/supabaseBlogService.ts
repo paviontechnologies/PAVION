@@ -229,6 +229,60 @@ export async function verifyBlogAdminSession(): Promise<boolean> {
   }
 }
 
+export interface DailyAnalyticsStats {
+  siteOpens: number;
+  pageViews: number;
+  blogViews: number;
+  uniqueVisitors: number;
+}
+
+export interface AnalyticsRecentEvent {
+  type: 'blog_view' | 'site_open' | 'page_view';
+  path: string;
+  slug: string | null;
+  ts: string;
+}
+
+export interface SiteAnalyticsData {
+  totalSiteOpens: number;
+  totalPageViews: number;
+  totalBlogViews: number;
+  uniqueVisitors: number;
+  blogViews: Record<string, number>;
+  pageViews: Record<string, number>;
+  daily: Record<string, DailyAnalyticsStats>;
+  recentEvents: AnalyticsRecentEvent[];
+  updatedAt: string | null;
+}
+
+const ANALYTICS_API_URL =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+    ? 'https://paviontechnologies.com/api/analytics'
+    : '/api/analytics';
+
+export async function getSiteAnalytics(): Promise<SiteAnalyticsData> {
+  const token = getAdminToken();
+  if (!token) {
+    throw new Error('Unauthorized: Please log in to view analytics.');
+  }
+
+  const res = await fetch(ANALYTICS_API_URL, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.analytics) {
+    if (res.status === 401) {
+      clearAdminToken();
+    }
+    throw new Error(data?.error || 'Failed to fetch analytics data.');
+  }
+
+  return data.analytics as SiteAnalyticsData;
+}
+
 /**
  * Fetch all published blogs from Cloudflare KV & Supabase (with automatic LocalStorage fallback)
  */

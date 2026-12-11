@@ -10,8 +10,19 @@ declare global {
 
 const COOKIE_CONSENT_KEY = 'pavion_cookie_consent_v1';
 const GA_MEASUREMENT_ID = (import.meta.env.VITE_GA_MEASUREMENT_ID as string) || '';
+const SESSION_COUNTED_KEY = 'pavion_session_counted_v1';
+const VISITOR_COUNTED_KEY = 'pavion_visitor_counted_v1';
+const VIEWED_SLUGS_KEY = 'pavion_viewed_slugs_v1';
+
+const ANALYTICS_TRACK_URL =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+    ? 'https://paviontechnologies.com/api/analytics/track'
+    : '/api/analytics/track';
 
 let isInitialized = false;
+let lastTrackedPath = '';
+let lastTrackedAt = 0;
 
 export const hasConsent = (): boolean => {
   try {
@@ -64,7 +75,84 @@ const loadGoogleAnalytics = (): void => {
   }
 };
 
+function sendFirstPartyPageView(rawPath: string): void {
+  if (typeof window === 'undefined') return;
+
+  const cleanPath = rawPath === '/' ? '/' : rawPath.replace(/\/+$/, '') || '/';
+
+  // Skip admin routes so admin usage doesn't inflate traffic counts
+  if (cleanPath.startsWith('/admin') || cleanPath.startsWith('/publish-blog')) {
+    return;
+  }
+
+  // Guard against React StrictMode double-effects within 2 seconds on the same path
+  const now = Date.now();
+  if (cleanPath === lastTrackedPath && now - lastTrackedAt < 2000) {
+    return;
+  }
+  lastTrackedPath = cleanPath;
+  lastTrackedAt = now;
+
+  // Detect blog slug when visiting /blog/:slug
+  let slug = '';
+  if (cleanPath.startsWith('/blog/')) {
+    slug = decodeURIComponent(cleanPath.slice('/blog/'.length).split('/')[0] || '').trim();
+  }
+
+  let isNewSession = false;
+  let isNewVisitor = false;
+  let isNewBlogView = false;
+
+  try {
+    if (sessionStorage.getItem(SESSION_COUNTED_KEY) !== '1') {
+      sessionStorage.setItem(SESSION_COUNTED_KEY, '1');
+      isNewSession = true;
+    }
+  } catch {
+    isNewSession = false;
+  }
+
+  try {
+    if (localStorage.getItem(VISITOR_COUNTED_KEY) !== '1') {
+      localStorage.setItem(VISITOR_COUNTED_KEY, '1');
+      isNewVisitor = true;
+    }
+  } catch {
+    isNewVisitor = false;
+  }
+
+  if (slug) {
+    try {
+      const rawSlugs = sessionStorage.getItem(VIEWED_SLUGS_KEY);
+      const viewed: string[] = rawSlugs ? JSON.parse(rawSlugs) : [];
+      if (!viewed.includes(slug)) {
+        sessionStorage.setItem(VIEWED_SLUGS_KEY, JSON.stringify([...viewed, slug].slice(-100)));
+        isNewBlogView = true;
+      }
+    } catch {
+      isNewBlogView = true;
+    }
+  }
+
+  fetch(ANALYTICS_TRACK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: cleanPath,
+      slug: slug || undefined,
+      isNewSession,
+      isNewVisitor,
+      isNewBlogView,
+    }),
+    keepalive: true,
+  }).catch(() => {
+    // Silent fail so tracking never impacts user navigation
+  });
+}
+
 export const trackPageView = (path: string, title?: string): void => {
+  sendFirstPartyPageView(path);
+
   if (!hasConsent() || !isInitialized || !window.gtag) return;
 
   try {

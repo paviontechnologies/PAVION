@@ -76,6 +76,25 @@ async function createAdminToken(secret, ttlMs = 24 * 60 * 60 * 1000) {
   return { token: `${payloadB64}.${sigB64}`, expiresAt: payload.exp };
 }
 
+function getIstDateString(date = new Date()) {
+  const ist = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
+
+function getDefaultAnalytics() {
+  return {
+    totalSiteOpens: 0,
+    totalPageViews: 0,
+    totalBlogViews: 0,
+    uniqueVisitors: 0,
+    blogViews: {},
+    pageViews: {},
+    daily: {},
+    recentEvents: [],
+    updatedAt: null,
+  };
+}
+
 async function verifyAdminRequest(request, env) {
   if (!env.ADMIN_PASSWORD) {
     return { ok: false, status: 500, error: 'Admin password secret is not configured on the server.' };
@@ -254,6 +273,104 @@ export default {
         return jsonResponse({ success: false, authenticated: false, error: auth.error }, auth.status);
       }
       return jsonResponse({ success: true, authenticated: true, expiresAt: auth.payload.exp });
+    }
+
+    // 1.6. First-Party Traffic & Blog Analytics Endpoints
+    if (url.pathname === '/api/analytics/track') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ success: false, error: 'Method not allowed.' }, 405);
+      }
+      try {
+        const body = await request.json().catch(() => ({}));
+        const rawPath = typeof body?.path === 'string' ? body.path.trim() : '/';
+        const cleanPath = (rawPath.startsWith('/') ? rawPath : '/' + rawPath).slice(0, 160) || '/';
+
+        // Never count admin routes as public visitor traffic
+        if (cleanPath.startsWith('/admin') || cleanPath.startsWith('/publish-blog')) {
+          return jsonResponse({ success: true, skipped: true });
+        }
+
+        const rawSlug = typeof body?.slug === 'string' ? body.slug.trim() : '';
+        const cleanSlug = rawSlug.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 150);
+        const isNewSession = Boolean(body?.isNewSession);
+        const isNewVisitor = Boolean(body?.isNewVisitor);
+        const isNewBlogView = Boolean(cleanSlug) && body?.isNewBlogView !== false;
+
+        const stored = await env.PAVION_BLOGS.get('analytics_v1', { type: 'json' });
+        const data = stored && typeof stored === 'object' ? { ...getDefaultAnalytics(), ...stored } : getDefaultAnalytics();
+        if (!data.blogViews || typeof data.blogViews !== 'object') data.blogViews = {};
+        if (!data.pageViews || typeof data.pageViews !== 'object') data.pageViews = {};
+        if (!data.daily || typeof data.daily !== 'object') data.daily = {};
+        if (!Array.isArray(data.recentEvents)) data.recentEvents = [];
+
+        const today = getIstDateString();
+        const dayStats = data.daily[today] || { siteOpens: 0, pageViews: 0, blogViews: 0, uniqueVisitors: 0 };
+
+        data.totalPageViews += 1;
+        dayStats.pageViews += 1;
+        data.pageViews[cleanPath] = (data.pageViews[cleanPath] || 0) + 1;
+
+        if (isNewSession) {
+          data.totalSiteOpens += 1;
+          dayStats.siteOpens += 1;
+        }
+        if (isNewVisitor) {
+          data.uniqueVisitors += 1;
+          dayStats.uniqueVisitors += 1;
+        }
+        if (isNewBlogView) {
+          data.totalBlogViews += 1;
+          dayStats.blogViews += 1;
+          data.blogViews[cleanSlug] = (data.blogViews[cleanSlug] || 0) + 1;
+        }
+
+        data.daily[today] = dayStats;
+
+        // Keep only the latest 60 daily entries to keep KV payload tiny
+        const sortedDays = Object.keys(data.daily).sort();
+        if (sortedDays.length > 60) {
+          const toRemove = sortedDays.slice(0, sortedDays.length - 60);
+          for (const oldDay of toRemove) {
+            delete data.daily[oldDay];
+          }
+        }
+
+        data.recentEvents = [
+          {
+            type: isNewBlogView ? 'blog_view' : isNewSession ? 'site_open' : 'page_view',
+            path: cleanPath,
+            slug: cleanSlug || null,
+            ts: new Date().toISOString(),
+          },
+          ...data.recentEvents,
+        ].slice(0, 25);
+
+        data.updatedAt = new Date().toISOString();
+
+        await env.PAVION_BLOGS.put('analytics_v1', JSON.stringify(data));
+        return jsonResponse({ success: true });
+      } catch (err) {
+        console.error('Analytics track error:', err);
+        return jsonResponse({ success: false, error: err.message }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/analytics') {
+      if (request.method !== 'GET') {
+        return jsonResponse({ success: false, error: 'Method not allowed.' }, 405);
+      }
+      const auth = await verifyAdminRequest(request, env);
+      if (!auth.ok) {
+        return jsonResponse({ success: false, error: auth.error }, auth.status);
+      }
+      try {
+        const stored = await env.PAVION_BLOGS.get('analytics_v1', { type: 'json' });
+        const analytics = stored && typeof stored === 'object' ? { ...getDefaultAnalytics(), ...stored } : getDefaultAnalytics();
+        return jsonResponse({ success: true, analytics });
+      } catch (err) {
+        console.error('Analytics fetch error:', err);
+        return jsonResponse({ success: false, error: err.message }, 500);
+      }
     }
 
     // 2. Handle /api/blogs API endpoints

@@ -33,10 +33,12 @@ import {
   Phone,
   Mail,
   MapPin,
-  Linkedin
+  Linkedin,
+  BarChart3
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import SEO from '../components/SEO';
+import AdminAnalyticsTab from '../components/AdminAnalyticsTab';
 import { 
   createBlogPost, 
   getSupabaseBlogs, 
@@ -46,7 +48,9 @@ import {
   loginBlogAdmin,
   verifyBlogAdminSession,
   clearAdminToken,
-  getAdminToken
+  getAdminToken,
+  getSiteAnalytics,
+  SiteAnalyticsData
 } from '../services/supabaseBlogService';
 import { 
   getSavedApplications, 
@@ -93,8 +97,8 @@ export const BlogAdminPage: React.FC = () => {
     };
   }, []);
 
-  // Top Tabs: 'create' | 'manage' | 'applications'
-  const [activeAdminTab, setActiveAdminTab] = useState<'create' | 'manage' | 'applications'>('create');
+  // Top Tabs: 'create' | 'manage' | 'applications' | 'analytics'
+  const [activeAdminTab, setActiveAdminTab] = useState<'create' | 'manage' | 'applications' | 'analytics'>('create');
 
   // Form State
   const [title, setTitle] = useState('');
@@ -138,6 +142,11 @@ export const BlogAdminPage: React.FC = () => {
   const [applicationSearch, setApplicationSearch] = useState('');
   const [deleteAppConfirmId, setDeleteAppConfirmId] = useState<string | null>(null);
 
+  // Analytics State
+  const [analyticsData, setAnalyticsData] = useState<SiteAnalyticsData | null>(null);
+  const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState('');
+
   const loadApplications = () => {
     const apps = getSavedApplications();
     setJobApplications(apps);
@@ -174,13 +183,32 @@ export const BlogAdminPage: React.FC = () => {
     }
   }, [title]);
 
-  // Load existing blogs and applications on mount
+  // Load existing blogs, applications, and analytics on mount
   useEffect(() => {
     if (isAuthenticated) {
       loadBlogs();
       loadApplications();
+      loadAnalytics();
     }
   }, [isAuthenticated]);
+
+  const loadAnalytics = async () => {
+    setIsLoadingAnalytics(true);
+    setAnalyticsError('');
+    try {
+      const stats = await getSiteAnalytics();
+      setAnalyticsData(stats);
+    } catch (err: any) {
+      if (!getAdminToken()) {
+        setIsAuthenticated(false);
+        setPinError('Session expired. Please log in again.');
+      } else {
+        setAnalyticsError(err?.message || 'Unable to load analytics.');
+      }
+    } finally {
+      setIsLoadingAnalytics(false);
+    }
+  };
 
   const loadBlogs = async () => {
     setIsLoadingBlogs(true);
@@ -538,7 +566,7 @@ export const BlogAdminPage: React.FC = () => {
         </div>
 
         {/* Primary Action Tabs */}
-        <div className="flex items-center gap-3 border-b border-white/10 pb-4">
+        <div className="flex flex-wrap items-center gap-3 border-b border-white/10 pb-4">
           <button
             type="button"
             onClick={() => setActiveAdminTab('create')}
@@ -577,6 +605,21 @@ export const BlogAdminPage: React.FC = () => {
             }`}
           >
             <Briefcase className="w-4 h-4 text-blue-400" /> 📑 Candidate Applications ({jobApplications.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveAdminTab('analytics');
+              loadAnalytics();
+              loadBlogs();
+            }}
+            className={`px-5 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 transition-all cursor-pointer ${
+              activeAdminTab === 'analytics'
+                ? 'bg-gradient-to-r from-emerald-500 to-cyan-600 text-white shadow-lg shadow-emerald-500/25'
+                : 'bg-[#0E1326] text-slate-400 hover:text-white border border-white/10'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4 text-emerald-400" /> 📊 Traffic & Blog Analytics
           </button>
         </div>
 
@@ -1139,6 +1182,23 @@ export const BlogAdminPage: React.FC = () => {
             )}
 
           </div>
+        )}
+
+        {/* ============================================================ */}
+        {/* TAB 4: WEBSITE TRAFFIC & BLOG VIEW ANALYTICS                 */}
+        {/* ============================================================ */}
+        {activeAdminTab === 'analytics' && (
+          <AdminAnalyticsTab
+            blogs={allManageableBlogs.map((b) => ({
+              slug: b.slug,
+              title: b.title,
+              category: b.category,
+            }))}
+            analytics={analyticsData}
+            isLoading={isLoadingAnalytics}
+            error={analyticsError}
+            onRefresh={loadAnalytics}
+          />
         )}
 
         {/* ============================================================ */}
