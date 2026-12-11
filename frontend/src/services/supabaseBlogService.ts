@@ -161,6 +161,74 @@ const CLOUDFLARE_BLOGS_API =
     ? 'https://paviontechnologies.com/api/blogs'
     : '/api/blogs';
 
+const ADMIN_TOKEN_KEY = 'pavion_blog_admin_token';
+
+export function getAdminToken(): string | null {
+  try {
+    return localStorage.getItem(ADMIN_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function clearAdminToken(): void {
+  try {
+    localStorage.removeItem(ADMIN_TOKEN_KEY);
+    localStorage.removeItem('pavion_blog_admin_auth');
+  } catch {
+    // ignore
+  }
+}
+
+export async function loginBlogAdmin(password: string): Promise<string> {
+  const res = await fetch(`${CLOUDFLARE_BLOGS_API}/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.token) {
+    throw new Error(data?.error || 'Invalid admin password.');
+  }
+
+  try {
+    localStorage.removeItem('pavion_blog_admin_auth');
+    localStorage.setItem(ADMIN_TOKEN_KEY, data.token);
+  } catch {
+    // ignore storage quota errors
+  }
+
+  return data.token;
+}
+
+export async function verifyBlogAdminSession(): Promise<boolean> {
+  const token = getAdminToken();
+  if (!token) {
+    clearAdminToken();
+    return false;
+  }
+
+  try {
+    const res = await fetch(`${CLOUDFLARE_BLOGS_API}/verify`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      clearAdminToken();
+      return false;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!data?.authenticated) {
+      clearAdminToken();
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetch all published blogs from Cloudflare KV & Supabase (with automatic LocalStorage fallback)
  */
@@ -183,14 +251,18 @@ export async function getSupabaseBlogs(includeDeleted = false): Promise<BlogPost
     console.warn('Cloudflare KV blogs fetch note:', cfErr);
   }
 
-  // 2. Auto-sync: If user published any blogs in localStorage on this machine that are not yet in Cloudflare KV, sync them now!
-  if (localList.length > 0) {
+  // 2. Auto-sync: If authenticated admin has local posts not yet in Cloudflare KV, sync them with admin token
+  const adminToken = getAdminToken();
+  if (adminToken && localList.length > 0) {
     const cfSlugs = new Set(cloudflareList.map((p) => p.slug));
     for (const localPost of localList) {
       if (!cfSlugs.has(localPost.slug) && !deletedSlugs.has(localPost.slug)) {
         fetch(CLOUDFLARE_BLOGS_API, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
           body: JSON.stringify(localPost),
         }).catch((e) => console.warn('Background sync note:', e));
       }
@@ -436,26 +508,35 @@ export async function createBlogPost(input: NewBlogPostInput): Promise<DbBlogPos
     created_at: new Date().toISOString()
   };
 
+  const token = getAdminToken();
+  if (!token) {
+    throw new Error('Unauthorized: Please log in to publish a blog post.');
+  }
+
   let createdPost: DbBlogPost = {
     id: 'blog_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
     ...newPost
   };
 
-  // 1. Save to Cloudflare KV Global API (syncs across all devices & laptops worldwide)
-  try {
-    const res = await fetch(CLOUDFLARE_BLOGS_API, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newPost)
-    });
-    if (res.ok) {
-      const resJson = await res.json();
-      if (resJson.success && resJson.blog) {
-        createdPost = resJson.blog as DbBlogPost;
-      }
+  // 1. Save to Cloudflare KV Global API (requires valid backend admin token)
+  const res = await fetch(CLOUDFLARE_BLOGS_API, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(newPost),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    if (res.status === 401) {
+      clearAdminToken();
     }
-  } catch (cfErr) {
-    console.warn('Cloudflare KV post error, using local fallback:', cfErr);
+    throw new Error(resJson?.error || 'Unauthorized or failed to publish blog.');
+  }
+  if (resJson.blog) {
+    createdPost = resJson.blog as DbBlogPost;
   }
 
   // 2. Also try Supabase (optional fallback)
@@ -482,19 +563,31 @@ export async function createBlogPost(input: NewBlogPostInput): Promise<DbBlogPos
  * Delete blog post by ID or Slug globally
  */
 export async function deleteBlogPost(slugOrId: string): Promise<boolean> {
+  const token = getAdminToken();
+  if (!token) {
+    throw new Error('Unauthorized: Please log in to delete a blog post.');
+  }
+
+  // 1. Delete from Cloudflare KV Edge globally (requires valid backend admin token)
+  const res = await fetch(CLOUDFLARE_BLOGS_API, {
+    method: 'DELETE',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ slug: slugOrId, id: slugOrId }),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    if (res.status === 401) {
+      clearAdminToken();
+    }
+    throw new Error(resJson?.error || 'Unauthorized or failed to delete blog.');
+  }
+
   markSlugAsDeleted(slugOrId);
   removeLocalStoredBlog(slugOrId);
-
-  // 1. Delete from Cloudflare KV Edge globally
-  try {
-    await fetch(CLOUDFLARE_BLOGS_API, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slug: slugOrId, id: slugOrId, pin: 'pavion2026' })
-    });
-  } catch (cfErr) {
-    console.warn('Cloudflare KV delete error:', cfErr);
-  }
 
   // 2. Delete from Supabase if connected
   try {

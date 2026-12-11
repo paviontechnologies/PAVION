@@ -16,6 +16,102 @@ function jsonResponse(data, status = 200) {
   });
 }
 
+async function sha256Bytes(text) {
+  const data = new TextEncoder().encode(text);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return new Uint8Array(hashBuffer);
+}
+
+async function constantTimeEqualStrings(a, b) {
+  const [hashA, hashB] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
+  if (hashA.length !== hashB.length) return false;
+  let diff = 0;
+  for (let i = 0; i < hashA.length; i++) {
+    diff |= hashA[i] ^ hashB[i];
+  }
+  return diff === 0;
+}
+
+function toBase64Url(uint8Array) {
+  let binary = '';
+  for (let i = 0; i < uint8Array.length; i++) {
+    binary += String.fromCharCode(uint8Array[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str) {
+  const base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = base64.length % 4 === 0 ? '' : '='.repeat(4 - (base64.length % 4));
+  const binary = atob(base64 + pad);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function getHmacKey(secret) {
+  const keyMaterial = await sha256Bytes(`pavion-admin-token-key:${secret}`);
+  return crypto.subtle.importKey(
+    'raw',
+    keyMaterial,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+async function createAdminToken(secret, ttlMs = 24 * 60 * 60 * 1000) {
+  const payload = {
+    role: 'admin',
+    iat: Date.now(),
+    exp: Date.now() + ttlMs,
+    nonce: toBase64Url(crypto.getRandomValues(new Uint8Array(12))),
+  };
+  const payloadB64 = toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await getHmacKey(secret);
+  const sigBuffer = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  const sigB64 = toBase64Url(new Uint8Array(sigBuffer));
+  return { token: `${payloadB64}.${sigB64}`, expiresAt: payload.exp };
+}
+
+async function verifyAdminRequest(request, env) {
+  if (!env.ADMIN_PASSWORD) {
+    return { ok: false, status: 500, error: 'Admin password secret is not configured on the server.' };
+  }
+  const authHeader = request.headers.get('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Unauthorized: Missing admin authorization token.' };
+  }
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return { ok: false, status: 401, error: 'Unauthorized: Invalid token format.' };
+  }
+  const [payloadB64, sigB64] = parts;
+  try {
+    const key = await getHmacKey(env.ADMIN_PASSWORD);
+    const sigBytes = fromBase64Url(sigB64);
+    const isValid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes,
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!isValid) {
+      return { ok: false, status: 401, error: 'Unauthorized: Invalid admin token.' };
+    }
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64)));
+    if (!payload || payload.role !== 'admin' || typeof payload.exp !== 'number' || Date.now() > payload.exp) {
+      return { ok: false, status: 401, error: 'Unauthorized: Session expired. Please login again.' };
+    }
+    return { ok: true, payload };
+  } catch {
+    return { ok: false, status: 401, error: 'Unauthorized: Token verification failed.' };
+  }
+}
+
 const ROUTE_METADATA = {
   '/': {
     title: 'Pavion Technologies - Custom Software, ERP/CRM & Dedicated Engineering Squads',
@@ -123,9 +219,46 @@ export default {
       });
     }
 
+    // 1.5. Admin Authentication Endpoints (/api/blogs/login & /api/blogs/verify)
+    if (url.pathname === '/api/blogs/login') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ success: false, error: 'Method not allowed.' }, 405);
+      }
+      try {
+        if (!env.ADMIN_PASSWORD) {
+          return jsonResponse({ success: false, error: 'Server admin password is not configured.' }, 500);
+        }
+        const body = await request.json();
+        const password = typeof body?.password === 'string' ? body.password : '';
+        if (!password) {
+          return jsonResponse({ success: false, error: 'Password is required.' }, 400);
+        }
+        const matches = await constantTimeEqualStrings(password, env.ADMIN_PASSWORD);
+        if (!matches) {
+          await new Promise((r) => setTimeout(r, 350));
+          return jsonResponse({ success: false, error: 'Invalid admin password.' }, 401);
+        }
+        const { token, expiresAt } = await createAdminToken(env.ADMIN_PASSWORD);
+        return jsonResponse({ success: true, token, expiresAt });
+      } catch (err) {
+        return jsonResponse({ success: false, error: 'Invalid login request.' }, 400);
+      }
+    }
+
+    if (url.pathname === '/api/blogs/verify') {
+      if (request.method !== 'GET') {
+        return jsonResponse({ success: false, error: 'Method not allowed.' }, 405);
+      }
+      const auth = await verifyAdminRequest(request, env);
+      if (!auth.ok) {
+        return jsonResponse({ success: false, authenticated: false, error: auth.error }, auth.status);
+      }
+      return jsonResponse({ success: true, authenticated: true, expiresAt: auth.payload.exp });
+    }
+
     // 2. Handle /api/blogs API endpoints
     if (url.pathname === '/api/blogs' || url.pathname === '/api/blogs/') {
-      // GET /api/blogs - Fetch all dynamic blogs globally
+      // GET /api/blogs - Fetch all dynamic blogs globally (Public)
       if (request.method === 'GET') {
         try {
           const raw = await env.PAVION_BLOGS.get('blog_index', { type: 'json' });
@@ -137,8 +270,13 @@ export default {
         }
       }
 
-      // POST /api/blogs - Publish a new blog globally
+      // POST /api/blogs - Publish a new blog globally (Protected)
       if (request.method === 'POST') {
+        const auth = await verifyAdminRequest(request, env);
+        if (!auth.ok) {
+          return jsonResponse({ success: false, error: auth.error }, auth.status);
+        }
+
         try {
           const body = await request.json();
           if (!body.title || !body.content) {
@@ -187,16 +325,16 @@ export default {
         }
       }
 
-      // DELETE /api/blogs - Delete a blog post globally
+      // DELETE /api/blogs - Delete a blog post globally (Protected)
       if (request.method === 'DELETE') {
+        const auth = await verifyAdminRequest(request, env);
+        if (!auth.ok) {
+          return jsonResponse({ success: false, error: auth.error }, auth.status);
+        }
+
         try {
           const body = await request.json();
-          const { slug, id, pin } = body;
-
-          // Simple pin authorization
-          if (pin !== 'pavion2026') {
-            return jsonResponse({ success: false, error: 'Unauthorized: Invalid PIN' }, 401);
-          }
+          const { slug, id } = body;
 
           if (!slug && !id) {
             return jsonResponse({ success: false, error: 'Slug or ID is required' }, 400);

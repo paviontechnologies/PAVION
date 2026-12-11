@@ -42,7 +42,11 @@ import {
   getSupabaseBlogs, 
   deleteBlogPost, 
   optimizeAndCompressImage,
-  getDeletedSlugs 
+  getDeletedSlugs,
+  loginBlogAdmin,
+  verifyBlogAdminSession,
+  clearAdminToken,
+  getAdminToken
 } from '../services/supabaseBlogService';
 import { 
   getSavedApplications, 
@@ -50,8 +54,6 @@ import {
   StoredJobApplication 
 } from '../services/careerApplicationService';
 import { blogPosts, BlogPost } from '../data/blogData';
-
-const DEFAULT_PIN = import.meta.env.VITE_ADMIN_PIN || 'pavion2026';
 
 const categories = [
   'AI & Automation',
@@ -67,12 +69,29 @@ interface ManageableBlog extends BlogPost {
 }
 
 export const BlogAdminPage: React.FC = () => {
-  // Authentication
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return localStorage.getItem('pavion_blog_admin_auth') === 'true';
-  });
+  // Authentication (verified against backend Cloudflare Worker)
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(() => Boolean(getAdminToken()));
+  const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    if (!getAdminToken()) {
+      clearAdminToken();
+      setIsCheckingAuth(false);
+      return;
+    }
+    verifyBlogAdminSession().then((valid) => {
+      if (!active) return;
+      setIsAuthenticated(valid);
+      setIsCheckingAuth(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Top Tabs: 'create' | 'manage' | 'applications'
   const [activeAdminTab, setActiveAdminTab] = useState<'create' | 'manage' | 'applications'>('create');
@@ -191,20 +210,28 @@ export const BlogAdminPage: React.FC = () => {
     }
   };
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pinInput.trim() === DEFAULT_PIN) {
+    if (!pinInput) {
+      setPinError('Please enter your admin password.');
+      return;
+    }
+    setIsLoggingIn(true);
+    setPinError('');
+    try {
+      await loginBlogAdmin(pinInput);
       setIsAuthenticated(true);
-      localStorage.setItem('pavion_blog_admin_auth', 'true');
-      setPinError('');
-    } else {
-      setPinError('Incorrect PIN code. Default is pavion2026');
+      setPinInput('');
+    } catch (err: any) {
+      setPinError(err?.message || 'Invalid password. Access denied.');
+    } finally {
+      setIsLoggingIn(false);
     }
   };
 
   const handleLogout = () => {
+    clearAdminToken();
     setIsAuthenticated(false);
-    localStorage.removeItem('pavion_blog_admin_auth');
   };
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -301,6 +328,10 @@ export const BlogAdminPage: React.FC = () => {
       loadBlogs();
     } catch (err: any) {
       console.error(err);
+      if (!getAdminToken()) {
+        setIsAuthenticated(false);
+        setPinError('Session expired. Please log in again.');
+      }
       setSubmitStatus({
         type: 'error',
         message: err.message || 'Failed to publish blog.'
@@ -321,7 +352,13 @@ export const BlogAdminPage: React.FC = () => {
         message: `Blog post "${slugToDelete}" was permanently deleted from the website.`
       });
     } catch (err: any) {
-      alert('Delete failed: ' + (err.message || err));
+      if (!getAdminToken()) {
+        setDeleteConfirmSlug(null);
+        setIsAuthenticated(false);
+        setPinError('Session expired. Please log in again.');
+      } else {
+        alert('Delete failed: ' + (err.message || err));
+      }
     } finally {
       setDeletingSlug(null);
     }
@@ -339,6 +376,18 @@ export const BlogAdminPage: React.FC = () => {
     );
   }, [allManageableBlogs, manageSearch]);
 
+  // Verifying existing backend session
+  if (isCheckingAuth) {
+    return (
+      <div className="min-h-screen bg-[#070913] text-white flex items-center justify-center px-4 py-16">
+        <div className="flex flex-col items-center gap-4">
+          <div className="w-10 h-10 border-2 border-white/20 border-t-pink-500 rounded-full animate-spin" />
+          <p className="text-sm text-slate-400">Verifying admin session...</p>
+        </div>
+      </div>
+    );
+  }
+
   // Login Screen if not authenticated
   if (!isAuthenticated) {
     return (
@@ -354,20 +403,22 @@ export const BlogAdminPage: React.FC = () => {
           </div>
           <h1 className="text-2xl font-bold text-center text-white mb-2">Pavion Blog Admin</h1>
           <p className="text-sm text-slate-400 text-center mb-6">
-            Enter your Admin Security PIN to create, edit or delete blogs.
+            Enter your Admin Password to create, edit or delete blogs.
           </p>
 
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">
-                Security PIN / Password
+                Admin Password
               </label>
               <input
                 type="password"
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value)}
-                placeholder="Enter PIN (Default: pavion2026)"
-                className="w-full px-4 py-3 bg-[#151B33] border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-pink-500 focus:ring-1 focus:ring-pink-500 transition-all text-center tracking-widest text-lg font-mono"
+                placeholder="Enter admin password"
+                autoComplete="current-password"
+                disabled={isLoggingIn}
+                className="w-full px-4 py-3 bg-[#151B33] border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-pink-500 focus:ring-1 focus:ring-pink-500 transition-all text-center tracking-widest text-lg font-mono disabled:opacity-50"
                 autoFocus
               />
             </div>
@@ -380,9 +431,10 @@ export const BlogAdminPage: React.FC = () => {
 
             <button
               type="submit"
-              className="w-full py-3.5 bg-gradient-to-r from-pink-500 to-indigo-600 hover:from-pink-600 hover:to-indigo-700 text-white font-semibold rounded-xl shadow-lg shadow-pink-500/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isLoggingIn}
+              className="w-full py-3.5 bg-gradient-to-r from-pink-500 to-indigo-600 hover:from-pink-600 hover:to-indigo-700 text-white font-semibold rounded-xl shadow-lg shadow-pink-500/25 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              <Unlock className="w-4 h-4" /> Unlock Admin Portal
+              <Unlock className="w-4 h-4" /> {isLoggingIn ? 'Verifying...' : 'Unlock Admin Portal'}
             </button>
           </form>
 
